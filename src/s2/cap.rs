@@ -191,7 +191,7 @@ impl Cap {
     /// intersects reports whether this cap intersects the other cap.
     /// i.e. whether they have any points in common.
     pub fn intersects(&self, other: &Self) -> bool {
-        if self.is_full() || other.is_empty() {
+        if self.is_empty() || other.is_empty() {
             false
         } else {
             (self.radius + other.radius) >= self.center.chordangle(&other.center)
@@ -276,13 +276,13 @@ impl Region for Cap {
         let mut lng = s1::interval::FULL;
 
         // Check whether cap includes the south pole.
-        if lat.lo < PI / -2. {
-            lat.lo = PI / 2.;
+        if lat.lo <= -PI / 2. {
+            lat.lo = -PI / 2.;
             all_longitudes = true;
         }
 
         // Check whether cap includes the north pole.
-        if lat.hi > PI / 2. {
+        if lat.hi >= PI / 2. {
             lat.hi = PI / 2.;
             all_longitudes = true;
         }
@@ -298,7 +298,7 @@ impl Region for Cap {
             // minus the latitude). This formula also works for negative latitudes.
             //
             // The formula for sin(a) follows from the relationship h = 1 - cos(a).
-            let sin_a = self.radius.0.sin();
+            let sin_a = self.radius.sin();
             let sin_c = self.center.latitude().rad().cos();
             if sin_a <= sin_c {
                 let angle_a = (sin_a / sin_c).asin();
@@ -443,7 +443,7 @@ impl Cap {
     /// union returns the smallest cap which encloses this cap and other.
     pub fn union(&self, other: &Self) -> Self {
         // If the other cap is larger, swap self and other for the rest of the computations.
-        let (a, b) = if self.radius > other.radius {
+        let (a, b) = if self.radius >= other.radius {
             (self, other)
         } else {
             (other, self)
@@ -463,10 +463,10 @@ impl Cap {
             let res_radius = 0.5 * (distance + a_radius + b_radius);
             let res_center = interpolate_at_distance(
                 &Angle::from(Rad(0.5 * (distance - a_radius + b_radius))),
-                &self.center,
-                &other.center,
+                &a.center,
+                &b.center,
             );
-            Cap::from_center_chordangle(&res_center, &ChordAngle(res_radius))
+            Cap::from_center_angle(&res_center, &Angle::from(Rad(res_radius)))
         }
     }
 }
@@ -530,6 +530,7 @@ impl std::ops::Add<Cap> for Cap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::s2::latlng::LatLng;
 
     impl Angle {
         // radius_to_height converts an Angle into the height of the cap.
@@ -542,6 +543,127 @@ mod tests {
                 0.5 * ChordAngle::from(self).0
             }
         }
+    }
+
+    fn cap_from_degrees(lat: f64, lng: f64, radius: f64) -> Cap {
+        Cap::from_center_angle(
+            &Point::from(LatLng::from_degrees(lat, lng)),
+            &Deg(radius).into(),
+        )
+    }
+
+    fn assert_near(got: f64, want: f64, epsilon: f64) {
+        assert!((got - want).abs() <= epsilon, "got {got}, want {want}");
+    }
+
+    #[test]
+    fn test_cap_intersects() {
+        let empty = Cap::empty();
+        let full = Cap::full();
+        let x_axis = Cap::from(&Point::from_coords(1., 0., 0.));
+
+        assert!(!empty.intersects(&empty));
+        assert!(!empty.intersects(&full));
+        assert!(!full.intersects(&empty));
+        assert!(!empty.intersects(&x_axis));
+        assert!(!x_axis.intersects(&empty));
+
+        assert!(full.intersects(&full));
+        assert!(full.intersects(&x_axis));
+        assert!(x_axis.intersects(&full));
+        assert!(x_axis.intersects(&x_axis));
+    }
+
+    #[test]
+    fn test_cap_rect_bound() {
+        fn check(cap: Cap, lat: (f64, f64), lng: (f64, f64)) {
+            const EPSILON: f64 = 1e-13;
+            let r = cap.rect_bound();
+            assert_near(r.lat.lo.to_degrees(), lat.0, EPSILON);
+            assert_near(r.lat.hi.to_degrees(), lat.1, EPSILON);
+            assert_near(r.lng.lo.to_degrees(), lng.0, EPSILON);
+            assert_near(r.lng.hi.to_degrees(), lng.1, EPSILON);
+            assert_eq!(r.lng.is_full(), lng == (-180., 180.));
+        }
+        let all = (-180., 180.);
+
+        // Cap that includes the south pole.
+        check(cap_from_degrees(-45., 57., 50.), (-90., 5.), all);
+
+        // Cap that is tangent to the north pole.
+        let center = Point::from_coords(1., 0., 1.);
+        let cap = Cap::from_center_angle(&center, &Rad(PI / 4. + 1e-16).into());
+        check(cap, (0., 90.), all);
+
+        // Cap at 45 degrees that goes from the equator to the pole.
+        let cap = Cap::from_center_angle(&center, &Deg(45. + 5e-15).into());
+        check(cap, (0., 90.), all);
+
+        // The eastern hemisphere.
+        let center = Point::from_coords(0., 1., 0.);
+        let cap = Cap::from_center_angle(&center, &Rad(PI / 2. + 2e-16).into());
+        check(cap, (-90., 90.), all);
+
+        // A cap centered on the equator.
+        check(cap_from_degrees(0., 50., 20.), (-20., 20.), (30., 70.));
+
+        // A cap centered on the north pole.
+        check(cap_from_degrees(90., 123., 10.), (80., 90.), all);
+
+        // Empty and full caps.
+        assert!(Cap::empty().rect_bound().is_empty());
+        assert!(Cap::full().rect_bound().is_full());
+    }
+
+    #[test]
+    fn test_cap_union() {
+        // Two caps which have the same center but one has a larger radius.
+        let a = cap_from_degrees(50., 10., 0.2);
+        let b = cap_from_degrees(50., 10., 0.3);
+        assert!(b.contains(&a));
+        assert_eq!(b, a.union(&b));
+
+        // Two caps where one is the full cap.
+        assert!(a.union(&Cap::full()).is_full());
+
+        // Two caps where one is the empty cap.
+        assert_eq!(a, a.union(&Cap::empty()));
+
+        // Two caps which have different centers, one entirely encompasses the other.
+        let c = cap_from_degrees(51., 11., 1.5);
+        assert!(c.contains(&a));
+        assert_eq!(c, a.union(&c));
+
+        // Two entirely disjoint caps.
+        let d = cap_from_degrees(51., 11., 0.1);
+        assert!(!d.contains(&a));
+        assert!(!d.intersects(&a));
+        let u = a.union(&d);
+        assert!(u.approx_eq(&d.union(&a)));
+        assert_near(u.center.latitude().deg(), 50.4588, 0.001);
+        assert_near(u.center.longitude().deg(), 10.4525, 0.001);
+        assert_near(u.radius().deg(), 0.7425, 0.001);
+
+        // Two partially overlapping caps.
+        let e = cap_from_degrees(50.3, 10.3, 0.2);
+        assert!(!e.contains(&a));
+        assert!(e.intersects(&a));
+        let u = a.union(&e);
+        assert!(u.approx_eq(&e.union(&a)));
+        assert_near(u.center.latitude().deg(), 50.1500, 0.001);
+        assert_near(u.center.longitude().deg(), 10.1495, 0.001);
+        assert_near(u.radius().deg(), 0.3781, 0.001);
+
+        // Two very large caps, whose radius sums to in excess of 180 degrees, and
+        // whose centers are not antipodal.
+        let z_axis = Point::from_coords(0., 0., 1.);
+        let f = Cap::from_center_angle(&z_axis, &Deg(150.).into());
+        let g = Cap::from_center_angle(&Point::from_coords(0., 1., 0.), &Deg(150.).into());
+        assert!(f.union(&g).is_full());
+
+        // Two non-overlapping hemisphere caps with antipodal centers.
+        let hemi = Cap::from_center_height(&z_axis, 1.);
+        assert!(hemi.union(&hemi.complement()).is_full());
     }
 }
 
@@ -811,82 +933,6 @@ func TestCapRadiusToHeight(t *testing.T) {
     }
 }
 
-func TestCapRectBounds(t *testing.T) {
-    const epsilon = 1e-13
-    var tests = []struct {
-        desc     string
-        have     Cap
-        latLoDeg float64
-        latHiDeg float64
-        lngLoDeg float64
-        lngHiDeg float64
-        isFull   bool
-    }{
-        {
-            "Cap that includes South Pole.",
-            CapFromCenterAngle(PointFromLatLng(LatLngFromDegrees(-45, 57)), s1.Degree*50),
-            -90, 5, -180, 180, true,
-        },
-        {
-            "Cap that is tangent to the North Pole.",
-            CapFromCenterAngle(PointFromCoords(1, 0, 1), s1.Radian*(math.Pi/4.0+1e-16)),
-            0, 90, -180, 180, true,
-        },
-        {
-            "Cap that at 45 degree center that goes from equator to the pole.",
-            CapFromCenterAngle(PointFromCoords(1, 0, 1), s1.Degree*(45+5e-15)),
-            0, 90, -180, 180, true,
-        },
-        {
-            "The eastern hemisphere.",
-            CapFromCenterAngle(Point{r3.Vector{0, 1, 0}}, s1.Radian*(math.Pi/2+2e-16)),
-            -90, 90, -180, 180, true,
-        },
-        {
-            "A cap centered on the equator.",
-            CapFromCenterAngle(PointFromLatLng(LatLngFromDegrees(0, 50)), s1.Degree*20),
-            -20, 20, 30, 70, false,
-        },
-        {
-            "A cap centered on the North Pole.",
-            CapFromCenterAngle(PointFromLatLng(LatLngFromDegrees(90, 123)), s1.Degree*10),
-            80, 90, -180, 180, true,
-        },
-    }
-
-    for _, test := range tests {
-        r := test.have.RectBound()
-        if !float64Near(s1.Angle(r.Lat.Lo).Degrees(), test.latLoDeg, epsilon) {
-            t.Errorf("%s: %v.RectBound(), Lat.Lo not close enough, got %0.20f, want %0.20f",
-                test.desc, test.have, s1.Angle(r.Lat.Lo).Degrees(), test.latLoDeg)
-        }
-        if !float64Near(s1.Angle(r.Lat.Hi).Degrees(), test.latHiDeg, epsilon) {
-            t.Errorf("%s: %v.RectBound(), Lat.Hi not close enough, got %0.20f, want %0.20f",
-                test.desc, test.have, s1.Angle(r.Lat.Hi).Degrees(), test.latHiDeg)
-        }
-        if !float64Near(s1.Angle(r.Lng.Lo).Degrees(), test.lngLoDeg, epsilon) {
-            t.Errorf("%s: %v.RectBound(), Lng.Lo not close enough, got %0.20f, want %0.20f",
-                test.desc, test.have, s1.Angle(r.Lng.Lo).Degrees(), test.lngLoDeg)
-        }
-        if !float64Near(s1.Angle(r.Lng.Hi).Degrees(), test.lngHiDeg, epsilon) {
-            t.Errorf("%s: %v.RectBound(), Lng.Hi not close enough, got %0.20f, want %0.20f",
-                test.desc, test.have, s1.Angle(r.Lng.Hi).Degrees(), test.lngHiDeg)
-        }
-        if got := r.Lng.IsFull(); got != test.isFull {
-            t.Errorf("%s: RectBound(%v).isFull() = %t, want %t", test.desc, test.have, got, test.isFull)
-        }
-    }
-
-    // Empty and full caps.
-    if !EmptyCap().RectBound().IsEmpty() {
-        t.Errorf("RectBound() on EmptyCap should be empty.")
-    }
-
-    if !FullCap().RectBound().IsFull() {
-        t.Errorf("RectBound() on FullCap should be full.")
-    }
-}
-
 func TestCapAddPoint(t *testing.T) {
     const epsilon = 1e-14
     tests := []struct {
@@ -1126,102 +1172,6 @@ func TestCapCentroid(t *testing.T) {
         if delta := got.Sub(want).Norm(); delta > 1e-15 {
             t.Errorf("%v.Sub(%v).Norm() = %v, want %v", got, want, delta, 1e-15)
         }
-    }
-}
-
-func TestCapUnion(t *testing.T) {
-    // Two caps which have the same center but one has a larger radius.
-    a := CapFromCenterAngle(PointFromLatLng(LatLngFromDegrees(50.0, 10.0)), s1.Degree*0.2)
-    b := CapFromCenterAngle(PointFromLatLng(LatLngFromDegrees(50.0, 10.0)), s1.Degree*0.3)
-    if !b.Contains(a) {
-        t.Errorf("%v.Contains(%v) = false, want true", b, a)
-    }
-    if got := b.ApproxEqual(a.Union(b)); !got {
-        t.Errorf("%v.ApproxEqual(%v) = %v, want true", b, a.Union(b), got)
-    }
-
-    // Two caps where one is the full cap.
-    if got := a.Union(FullCap()); !got.IsFull() {
-        t.Errorf("%v.Union(%v).IsFull() = %v, want true", a, got, got.IsFull())
-    }
-
-    // Two caps where one is the empty cap.
-    if got := a.Union(EmptyCap()); !a.ApproxEqual(got) {
-        t.Errorf("%v.Union(EmptyCap) = %v, want %v", a, got, a)
-    }
-
-    // Two caps which have different centers, one entirely encompasses the other.
-    c := CapFromCenterAngle(PointFromLatLng(LatLngFromDegrees(51.0, 11.0)), s1.Degree*1.5)
-    if !c.Contains(a) {
-        t.Errorf("%v.Contains(%v) = false, want true", c, a)
-    }
-    if got := a.Union(c).center; !got.ApproxEqual(c.center) {
-        t.Errorf("%v.Union(%v).center = %v, want %v", a, c, got, c.center)
-    }
-    if got := a.Union(c); !float64Eq(float64(got.Radius()), float64(c.Radius())) {
-        t.Errorf("%v.Union(%v).Radius = %v, want %v", a, c, got.Radius(), c.Radius())
-    }
-
-    // Two entirely disjoint caps.
-    d := CapFromCenterAngle(PointFromLatLng(LatLngFromDegrees(51.0, 11.0)), s1.Degree*0.1)
-    if d.Contains(a) {
-        t.Errorf("%v.Contains(%v) = true, want false", d, a)
-    }
-    if d.Intersects(a) {
-        t.Errorf("%v.Intersects(%v) = true, want false", d, a)
-    }
-
-    // Check union and reverse direction are the same.
-    aUnionD := a.Union(d)
-    if !aUnionD.ApproxEqual(d.Union(a)) {
-        t.Errorf("%v.Union(%v).ApproxEqual(%v.Union(%v)) = false, want true", a, d, d, a)
-    }
-    if got, want := LatLngFromPoint(aUnionD.center).Lat.Degrees(), 50.4588; !float64Near(got, want, 0.001) {
-        t.Errorf("%v.Center.Lat = %v, want %v", aUnionD, got, want)
-    }
-    if got, want := LatLngFromPoint(aUnionD.center).Lng.Degrees(), 10.4525; !float64Near(got, want, 0.001) {
-        t.Errorf("%v.Center.Lng = %v, want %v", aUnionD, got, want)
-    }
-    if got, want := aUnionD.Radius().Degrees(), 0.7425; !float64Near(got, want, 0.001) {
-        t.Errorf("%v.Radius = %v, want %v", aUnionD, got, want)
-    }
-
-    // Two partially overlapping caps.
-    e := CapFromCenterAngle(PointFromLatLng(LatLngFromDegrees(50.3, 10.3)), s1.Degree*0.2)
-    aUnionE := a.Union(e)
-    if e.Contains(a) {
-        t.Errorf("%v.Contains(%v) = false, want true", e, a)
-    }
-    if !e.Intersects(a) {
-        t.Errorf("%v.Intersects(%v) = false, want true", e, a)
-    }
-    if !aUnionE.ApproxEqual(e.Union(a)) {
-        t.Errorf("%v.Union(%v).ApproxEqual(%v.Union(%v)) = false, want true", a, e, e, a)
-    }
-    if got, want := LatLngFromPoint(aUnionE.center).Lat.Degrees(), 50.1500; !float64Near(got, want, 0.001) {
-        t.Errorf("%v.Center.Lat = %v, want %v", aUnionE, got, want)
-    }
-    if got, want := LatLngFromPoint(aUnionE.center).Lng.Degrees(), 10.1495; !float64Near(got, want, 0.001) {
-        t.Errorf("%v.Center.Lng = %v, want %v", aUnionE, got, want)
-    }
-    if got, want := aUnionE.Radius().Degrees(), 0.3781; !float64Near(got, want, 0.001) {
-        t.Errorf("%v.Radius = %v, want %v", aUnionE, got, want)
-    }
-
-    p1 := Point{r3.Vector{0, 0, 1}}
-    p2 := Point{r3.Vector{0, 1, 0}}
-    // Two very large caps, whose radius sums to in excess of 180 degrees, and
-    // whose centers are not antipodal.
-    f := CapFromCenterAngle(p1, s1.Degree*150)
-    g := CapFromCenterAngle(p2, s1.Degree*150)
-    if !f.Union(g).IsFull() {
-        t.Errorf("%v.Union(%v).IsFull() = false, want true", f, g)
-    }
-
-    // Two non-overlapping hemisphere caps with antipodal centers.
-    hemi := CapFromCenterHeight(p1, 1)
-    if !hemi.Union(hemi.Complement()).IsFull() {
-        t.Errorf("%v.Union(%v).Complement().IsFull() = false, want true", hemi, hemi.Complement())
     }
 }
 
