@@ -124,11 +124,12 @@ impl Metric {
     ///
     /// In C++, this is called GetLevelForMAXValue.
     pub fn min_level(&self, val: f64) -> u64 {
-        if val < 0. {
+        if val <= 0. {
             return MAX_LEVEL;
         }
 
-        let level = -ilogb(val / self.deriv) >> u64::from(self.dim - 1);
+        // Shift before negating: this rounds the level up, not down.
+        let level = -(ilogb(val / self.deriv) >> u64::from(self.dim - 1));
         if level > (MAX_LEVEL as i32) {
             MAX_LEVEL
         } else if level < 0 {
@@ -207,6 +208,23 @@ mod tests {
             assert!(MIN_WIDTHMETRIC.max_level(0.8 * width) == expected);
             assert!(MIN_WIDTHMETRIC.closest_level(1.2 * width) == expected);
             assert!(MIN_WIDTHMETRIC.closest_level(0.8 * width) == expected);
+
+            // Same thing for area.
+            let area = MIN_AREAMETRIC.deriv * 4.0_f64.powi(-level);
+            assert_eq!(expected, MIN_AREAMETRIC.min_level(area));
+            assert_eq!(expected, MIN_AREAMETRIC.max_level(area));
+            assert_eq!(expected, MIN_AREAMETRIC.closest_level(area));
+            assert_eq!(expected, MIN_AREAMETRIC.min_level(1.2 * area));
+            assert_eq!(expected, MIN_AREAMETRIC.max_level(0.8 * area));
+            assert_eq!(expected, MIN_AREAMETRIC.closest_level(1.2 * area));
+            assert_eq!(expected, MIN_AREAMETRIC.closest_level(0.8 * area));
+        }
+
+        // No level has a metric of zero.
+        for metric in [MIN_WIDTHMETRIC, MIN_AREAMETRIC] {
+            assert_eq!(MAX_LEVEL, metric.min_level(0.0));
+            assert_eq!(MAX_LEVEL, metric.max_level(0.0));
+            assert_eq!(MAX_LEVEL, metric.closest_level(0.0));
         }
     }
 
